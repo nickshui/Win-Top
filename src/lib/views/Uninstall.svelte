@@ -43,6 +43,15 @@
   let footprintCache = new Map();
   // 本次会话卸载过的应用：注册表里已经没有它们，但仍允许切回去复核残留 / 撤销清理。
   let removedApps = [];
+  // 卸载历史：隔离区目录即历史库，手动清空后列表为空。
+  let history = [];
+  let historyLoading = false;
+  let historyError = "";
+  let historyOpen = false;
+  let historyBusy = false;
+  // "" | token | "__all__"
+  let historyConfirm = "";
+  let historyExpanded = "";
   // 有待处理结果时切换应用的确认：{ app } | null
   let switchTarget = null;
 
@@ -56,6 +65,9 @@
   $: selectedArtifacts = artifacts.filter((item) => selectedPaths.has(item.path));
   $: selectedSize = selectedArtifacts.reduce((sum, item) => sum + (item.size || 0), 0);
   $: selectedUserData = selectedArtifacts.filter((item) => item.category === "user-data");
+  const HISTORY_WARN_BYTES = 1024 * 1024 * 1024;
+  $: historyTotal = history.reduce((sum, record) => sum + (record.size_bytes || 0), 0);
+  $: historyLarge = historyTotal >= HISTORY_WARN_BYTES;
 
   async function load() {
     loading = true;
@@ -79,6 +91,97 @@
     }
   }
 
+  // 卸载历史：读取隔离区里的清单；目录被手动清空时返回空列表，属正常状态。
+  async function loadHistory() {
+    historyLoading = true;
+    historyError = "";
+    try {
+      history = await invoke("list_uninstall_records");
+    } catch (error) {
+      historyError = "读取卸载历史失败：" + error;
+    } finally {
+      historyLoading = false;
+    }
+  }
+
+  function openHistory() {
+    if (flowLocked) return;
+    historyOpen = true;
+    historyConfirm = "";
+    loadHistory();
+  }
+
+  // 备份被删除后，本次会话里对应的「可撤销」入口也一并失效，避免点了才报错。
+  function dropUndoTokens(tokens) {
+    const gone = new Set(tokens);
+    removedApps = removedApps.map((item) =>
+      item.result?.undo_token && gone.has(item.result.undo_token)
+        ? { ...item, result: { ...item.result, undo_token: "" } }
+        : item
+    );
+    if (workflow.result?.undo_token && gone.has(workflow.result.undo_token)) {
+      workflow = { ...workflow, result: { ...workflow.result, undo_token: "" } };
+    }
+  }
+
+  async function undoHistoryRecord(record) {
+    if (historyBusy) return;
+    historyBusy = true;
+    try {
+      const message = await invoke("undo_removal", { undoToken: record.token });
+      pushToast(message, "ok");
+      historyExpanded = "";
+      await Promise.all([loadHistory(), load()]);
+    } catch (error) {
+      pushToast("撤销失败：" + error, "error");
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  async function deleteHistoryRecord(record) {
+    if (historyBusy) return;
+    historyBusy = true;
+    try {
+      const freed = await invoke("delete_uninstall_record", { token: record.token });
+      historyConfirm = "";
+      dropUndoTokens([record.token]);
+      pushToast(`已永久删除「${record.app_name}」的备份（${fmtBytes(freed)}）`, "ok");
+      await loadHistory();
+    } catch (error) {
+      pushToast("删除失败：" + error, "error");
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  async function clearHistory() {
+    if (historyBusy) return;
+    historyBusy = true;
+    try {
+      const result = await invoke("clear_uninstall_records");
+      historyConfirm = "";
+      dropUndoTokens(history.map((record) => record.token));
+      const failed = result.failed?.length || 0;
+      pushToast(
+        `已清空 ${result.removed} 条备份（${fmtBytes(result.freed_bytes)}）${failed ? `，${failed} 条失败` : ""}`,
+        failed ? "error" : "ok"
+      );
+      await loadHistory();
+    } catch (error) {
+      pushToast("清空失败：" + error, "error");
+    } finally {
+      historyBusy = false;
+    }
+  }
+
+  const fmtRecordTime = (ms) => {
+    if (!ms) return "—";
+    const value = new Date(ms);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(value.getHours())}:${pad(value.getMinutes())}`;
+  };
+
   // 图标按需批量提取；失败的应用回退为首字母头像（不影响列表可用性）。
   async function loadIcons(list) {
     try {
@@ -95,7 +198,10 @@
     }
   }
 
-  onMount(load);
+  onMount(() => {
+    load();
+    loadHistory();
+  });
   onDestroy(stopPolling);
 
   function matchesQuery(item, query) {
@@ -578,11 +684,19 @@
     </div>
   {/if}
 
+  {#if historyLarge}
+    <div class="admin-banner history-banner">
+      <span>卸载隔离区已占用 <strong>{fmtBytes(historyTotal)}</strong>（{history.length} 条记录），删除后不可恢复。</span>
+      <button class="elevate-btn" on:click={openHistory} disabled={flowLocked}>查看并清理</button>
+    </div>
+  {/if}
+
   <div class="ua">
     <div class="ua-list">
       <div class="ua-toolbar">
         <input class="search" aria-label="搜索应用或发行商" placeholder="搜索应用 / 发行商" bind:value={search} disabled={flowLocked} />
         <button class="ghost sm" on:click={load} disabled={loading || flowLocked}>刷新</button>
+        <button class="ghost sm" on:click={openHistory} disabled={flowLocked} title="查看隔离区里的卸载备份">历史{history.length ? ` ${history.length}` : ""}</button>
       </div>
       <div class="sort-row" aria-label="应用排序">
         {#each [["score", "推荐卸载度"], ["size", "体积"], ["lastUsed", "最近用"], ["installed", "安装日期"], ["name", "名称"]] as [key, label]}
@@ -720,6 +834,98 @@
   </div>
 </div>
 
+<Modal open={historyOpen} title="卸载历史" width={640} on:close={() => (historyOpen = false)}>
+  <div class="history">
+    <div class="history-summary">
+      <span>共 {history.length} 条记录 · 占用 <strong>{fmtBytes(historyTotal)}</strong></span>
+      {#if historyLarge}<span class="history-warn">超过 1 GB，建议清理不再需要的备份</span>{/if}
+    </div>
+
+    {#if historyLoading}
+      <p class="muted">正在读取隔离区…</p>
+    {:else if historyError}
+      <p class="history-error"><span>{historyError}</span><button class="ghost sm" on:click={loadHistory}>重试</button></p>
+    {:else if history.length === 0}
+      <p class="muted">暂无卸载记录。清理残留时移入隔离区的文件会出现在这里；手动清空后为空属正常状态。</p>
+    {:else}
+      <div class="history-list">
+        {#each history as record (record.token)}
+          {@const hasBackup = record.items.some((item) => item.exists)}
+          <div class="history-row">
+            <div class="history-main">
+              <button
+                class="history-head"
+                aria-expanded={historyExpanded === record.token}
+                on:click={() => (historyExpanded = historyExpanded === record.token ? "" : record.token)}
+              >
+                <span class="history-name">{record.app_name}</span>
+                <span class="history-meta">
+                  <span>{fmtRecordTime(record.created_ms)}</span>
+                  <span>·</span>
+                  <span>{record.item_count} 项</span>
+                  <span>·</span>
+                  <span>{fmtBytes(record.size_bytes)}</span>
+                  {#if !record.readable}<span class="chip caution">无清单</span>{/if}
+                  {#if record.readable && record.item_count > 0 && !hasBackup}<span class="chip caution">备份已缺失</span>{/if}
+                </span>
+              </button>
+              <div class="history-actions">
+                {#if record.readable && hasBackup}
+                  <button class="ghost sm" disabled={historyBusy} on:click={() => undoHistoryRecord(record)}>撤销恢复</button>
+                {/if}
+                <button
+                  class="ghost sm danger-text"
+                  disabled={historyBusy}
+                  on:click={() => (historyConfirm = historyConfirm === record.token ? "" : record.token)}
+                >删除</button>
+              </div>
+            </div>
+
+            {#if historyExpanded === record.token}
+              <ul class="history-items">
+                {#each record.items as item}
+                  <li class:missing={!item.exists}>
+                    <span class="chip">{item.kind === "reg" ? "注册表" : "文件"}</span>
+                    <span class="history-path" title={item.original}>{item.original}</span>
+                    {#if !item.exists}<span class="history-missing">备份已缺失</span>{/if}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+
+            {#if historyConfirm === record.token}
+              <div class="history-confirm">
+                <span>永久删除这条记录，无法恢复。</span>
+                <button class="ghost sm" disabled={historyBusy} on:click={() => (historyConfirm = "")}>取消</button>
+                <button class="danger-button sm" disabled={historyBusy} on:click={() => deleteHistoryRecord(record)}>确认删除</button>
+              </div>
+            {/if}
+          </div>
+        {/each}
+      </div>
+    {/if}
+
+    <div class="history-footer">
+      {#if history.length}
+        <button
+          class="ghost sm danger-text"
+          disabled={historyBusy}
+          on:click={() => (historyConfirm = historyConfirm === "__all__" ? "" : "__all__")}
+        >清空全部备份</button>
+      {/if}
+      <button class="primary" on:click={() => (historyOpen = false)}>关闭</button>
+    </div>
+
+    {#if historyConfirm === "__all__"}
+      <div class="history-confirm">
+        <span>将永久删除全部 {history.length} 条备份（{fmtBytes(historyTotal)}），无法恢复。</span>
+        <button class="ghost sm" disabled={historyBusy} on:click={() => (historyConfirm = "")}>取消</button>
+        <button class="danger-button sm" disabled={historyBusy} on:click={clearHistory}>确认清空</button>
+      </div>
+    {/if}
+  </div>
+</Modal>
+
 <Modal open={uninstallConfirm} title="确认卸载" on:close={() => (uninstallConfirm = false)}>
   <div class="confirm-copy">
     <p>即将卸载 <strong>{workflow.app?.entry.name}</strong>。厂商卸载器执行的删除不可由 Win-Top 撤销。</p>
@@ -786,6 +992,28 @@
   .uninstall-page { display: flex; flex-direction: column; gap: 14px; height: 100%; min-height: 0; overflow: hidden; }
   .admin-banner { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; flex: 0 0 auto; padding: 10px 14px; border: 1px solid rgba(245,158,11,.35); border-radius: var(--radius-sm); background: rgba(245,158,11,.1); color: #fcd34d; font-size: 13px; }
   .elevate-btn { padding: 5px 12px; border: 1px solid rgba(245,158,11,.45); border-radius: var(--radius-sm); background: rgba(245,158,11,.1); color: var(--warn); font-family: inherit; font-size: 12px; cursor: pointer; }
+  .history-banner { border-color: rgba(239,68,68,.35); background: rgba(239,68,68,.08); color: #fecaca; }
+  .history { display: flex; flex-direction: column; gap: var(--sp-3); }
+  .history-summary { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; font-size: 13px; }
+  .history-warn { color: var(--warn); }
+  .history-error { display: flex; align-items: center; gap: 8px; color: var(--danger); }
+  .history-list { display: flex; flex-direction: column; max-height: 46vh; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+  .history-row { border-bottom: 1px solid var(--border); }
+  .history-row:last-child { border-bottom: none; }
+  .history-main { display: flex; align-items: center; gap: 8px; padding: 8px 10px; }
+  .history-head { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 0; border: none; background: transparent; color: var(--text); font-family: inherit; text-align: left; cursor: pointer; }
+  .history-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 500; }
+  .history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; color: var(--text-muted); font-size: 11px; }
+  .history-actions { display: flex; flex-shrink: 0; gap: 6px; }
+  .history-items { display: flex; flex-direction: column; gap: 4px; margin: 0; padding: 0 10px 8px 24px; list-style: none; }
+  .history-items li { display: flex; align-items: center; gap: 6px; min-width: 0; color: var(--text-muted); font-size: 11px; }
+  .history-items li.missing { opacity: .55; }
+  .history-path { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--font-mono); }
+  .history-missing { flex-shrink: 0; color: var(--warn); }
+  .history-confirm { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 10px; border-top: 1px solid rgba(239,68,68,.25); background: rgba(239,68,68,.08); color: #fecaca; font-size: 12px; }
+  .history-confirm span { flex: 1; min-width: 180px; }
+  .history-footer { display: flex; justify-content: flex-end; gap: 8px; }
+  .danger-text { color: #fca5a5; }
   .ua { display: flex; gap: var(--sp-4); flex: 1; min-height: 0; }
   .ua-list { width: 360px; flex-shrink: 0; display: flex; flex-direction: column; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
   .ua-toolbar { display: flex; gap: var(--sp-2); padding: var(--sp-3); border-bottom: 1px solid var(--border); }

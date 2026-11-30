@@ -59,7 +59,40 @@ struct ManifestItem {
 struct Manifest {
     app_id: String,
     app_name: String,
+    /// 本次移入隔离区的字节数。旧清单没有该字段，首次列出时统计并回填。
+    #[serde(default)]
+    freed_bytes: u64,
     items: Vec<ManifestItem>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct QuarantineItemView {
+    pub kind: String,
+    pub original: String,
+    /// 对应的隔离备份是否仍在。
+    pub exists: bool,
+}
+
+#[derive(Serialize, Clone)]
+pub struct QuarantineRecord {
+    pub token: String,
+    pub app_id: String,
+    pub app_name: String,
+    pub created_ms: u64,
+    pub size_bytes: u64,
+    pub item_count: u32,
+    pub fs_count: u32,
+    pub reg_count: u32,
+    /// false：目录里没有可读清单（清理中断或外部改动），只能删除。
+    pub readable: bool,
+    pub items: Vec<QuarantineItemView>,
+}
+
+#[derive(Serialize, Default)]
+pub struct ClearHistoryResult {
+    pub removed: u32,
+    pub freed_bytes: u64,
+    pub failed: Vec<String>,
 }
 
 // ─── 厂商卸载器 ───────────────────────────────────────────────────────
@@ -532,12 +565,25 @@ pub fn remove_residue(app_id: &str, targets: Vec<String>) -> RemovalResult {
     let manifest = Manifest {
         app_id: app_id.to_string(),
         app_name: fp.app_name.clone(),
+        freed_bytes: freed,
         items,
     };
     let _ = fs::write(
         qdir.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest).unwrap_or_default(),
     );
+
+    // 一项都没移动成功时不留下空记录（否则历史里会出现 0 项 / 0 字节的条目）。
+    if manifest.items.is_empty() {
+        let _ = fs::remove_dir_all(&qdir);
+        return RemovalResult {
+            undo_token: String::new(),
+            freed_bytes: 0,
+            removed,
+            skipped,
+            warnings,
+        };
+    }
 
     RemovalResult {
         undo_token: token,
@@ -598,6 +644,7 @@ pub fn remove_stale_uninstall_entry(app_id: &str) -> Result<StaleEntryResult, St
     let manifest = Manifest {
         app_id: app.id.clone(),
         app_name: app.name.clone(),
+        freed_bytes: 0,
         items: vec![ManifestItem {
             kind: "reg".into(),
             original: key.clone(),
@@ -620,6 +667,9 @@ pub fn remove_stale_uninstall_entry(app_id: &str) -> Result<StaleEntryResult, St
 
 /// 撤销一次残留清理：文件移回原处、注册表键重新导入。
 pub fn undo_removal(undo_token: &str) -> Result<String, String> {
+    if !is_record_token(undo_token) {
+        return Err("记录标识不合法".to_string());
+    }
     let qdir = quarantine_base().join(undo_token);
     let bytes = fs::read(qdir.join("manifest.json")).map_err(|_| "找不到隔离清单".to_string())?;
     let manifest: Manifest = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
@@ -648,6 +698,10 @@ pub fn undo_removal(undo_token: &str) -> Result<String, String> {
             _ => {}
         }
     }
+    // 全部还原成功时记录已没有备份价值，随隔离目录一并移除；部分失败则保留以便重试。
+    if failed == 0 {
+        let _ = fs::remove_dir_all(&qdir);
+    }
     Ok(format!(
         "已还原「{}」的 {} 项残留{}",
         manifest.app_name,
@@ -658,6 +712,223 @@ pub fn undo_removal(undo_token: &str) -> Result<String, String> {
             String::new()
         }
     ))
+}
+
+// ─── 卸载历史（隔离区即历史库） ───────────────────────────────────────
+
+fn is_record_token(token: &str) -> bool {
+    token
+        .strip_prefix("wintop_")
+        .map(|rest| !rest.is_empty() && rest.len() <= 20 && rest.bytes().all(|b| b.is_ascii_digit()))
+        .unwrap_or(false)
+}
+
+/// 删除时只要求目录名是隔离区下的单个路径段（历史里可能含非标准命名的旧目录）。
+fn is_safe_record_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name != "."
+        && name != ".."
+        && !name.contains(['\\', '/', ':'])
+}
+
+/// 路径是否位于 `base` 之下（Windows 大小写不敏感）。
+fn path_within(child: &Path, base: &Path) -> bool {
+    let base = base.to_string_lossy().to_lowercase();
+    let base = base.trim_end_matches('\\');
+    let child = child.to_string_lossy().to_lowercase();
+    child == base || child.starts_with(&format!("{}\\", base))
+}
+
+/// 递归统计字节数与文件数；跳过符号链接/目录联接，避免跟随到隔离区外。
+fn dir_stats(path: &Path) -> (u64, u32) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return (0, 0);
+    };
+    if meta.file_type().is_symlink() {
+        return (0, 0);
+    }
+    if meta.is_file() {
+        return (meta.len(), 1);
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return (0, 0);
+    };
+    entries
+        .flatten()
+        .map(|entry| dir_stats(&entry.path()))
+        .fold((0, 0), |(bytes, files), (b, f)| (bytes + b, files + f))
+}
+
+fn record_created_ms(token: &str, dir: &Path) -> u64 {
+    token
+        .strip_prefix("wintop_")
+        .and_then(|rest| rest.parse::<u64>().ok())
+        .or_else(|| {
+            let modified = dir.metadata().ok()?.modified().ok()?;
+            modified.duration_since(UNIX_EPOCH).ok().map(|d| d.as_millis() as u64)
+        })
+        .unwrap_or(0)
+}
+
+/// 统计清单里各备份的实际大小。只接受位于隔离区内的路径，清单被篡改也不会越界遍历。
+fn manifest_size(base: &Path, manifest: &Manifest) -> u64 {
+    let base = fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
+    manifest
+        .items
+        .iter()
+        .map(|item| {
+            let Ok(stored) = fs::canonicalize(&item.stored) else {
+                return 0;
+            };
+            if !path_within(&stored, &base) {
+                return 0;
+            }
+            if item.kind == "reg" {
+                fs::metadata(&stored).map(|meta| meta.len()).unwrap_or(0)
+            } else {
+                dir_stats(&stored).0
+            }
+        })
+        .sum()
+}
+
+fn list_records_in(base: &Path) -> Vec<QuarantineRecord> {
+    let Ok(entries) = fs::read_dir(base) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let dir = entry.path();
+        let token = entry.file_name().to_string_lossy().to_string();
+        let created_ms = record_created_ms(&token, &dir);
+        let manifest_path = dir.join("manifest.json");
+        let manifest = fs::read(&manifest_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Manifest>(&bytes).ok());
+        match manifest {
+            Some(mut manifest) => {
+                // 旧清单没有大小：首次列出时统计一次并回填，后续直接读取。
+                if manifest.freed_bytes == 0 && !manifest.items.is_empty() {
+                    let measured = manifest_size(base, &manifest);
+                    if measured > 0 {
+                        manifest.freed_bytes = measured;
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&manifest) {
+                            let _ = fs::write(&manifest_path, bytes);
+                        }
+                    }
+                }
+                let items: Vec<QuarantineItemView> = manifest
+                    .items
+                    .iter()
+                    .map(|item| QuarantineItemView {
+                        kind: item.kind.clone(),
+                        original: item.original.clone(),
+                        exists: Path::new(&item.stored).exists(),
+                    })
+                    .collect();
+                let fs_count = items.iter().filter(|item| item.kind == "fs").count() as u32;
+                let reg_count = items.iter().filter(|item| item.kind == "reg").count() as u32;
+                out.push(QuarantineRecord {
+                    token,
+                    app_id: manifest.app_id,
+                    app_name: manifest.app_name,
+                    created_ms,
+                    size_bytes: manifest.freed_bytes,
+                    item_count: items.len() as u32,
+                    fs_count,
+                    reg_count,
+                    readable: true,
+                    items,
+                });
+            }
+            None => {
+                let (bytes, files) = dir_stats(&dir);
+                out.push(QuarantineRecord {
+                    token,
+                    app_id: String::new(),
+                    app_name: "未知记录".to_string(),
+                    created_ms,
+                    size_bytes: bytes,
+                    item_count: files,
+                    fs_count: 0,
+                    reg_count: 0,
+                    readable: false,
+                    items: Vec::new(),
+                });
+            }
+        }
+    }
+    out.sort_by(|left, right| right.created_ms.cmp(&left.created_ms));
+    out
+}
+
+/// 列出隔离区里的卸载记录；目录不存在或为空时返回空列表。
+pub fn list_uninstall_records() -> Vec<QuarantineRecord> {
+    list_records_in(&quarantine_base())
+}
+
+fn record_dir_in(base: &Path, token: &str) -> Result<PathBuf, String> {
+    if !is_safe_record_name(token) {
+        return Err("记录标识不合法".to_string());
+    }
+    let canonical_base = fs::canonicalize(base).map_err(|_| "隔离区不存在".to_string())?;
+    let canonical_dir =
+        fs::canonicalize(base.join(token)).map_err(|_| "记录不存在".to_string())?;
+    if !path_within(&canonical_dir, &canonical_base) {
+        return Err("记录不在隔离区内".to_string());
+    }
+    Ok(canonical_dir)
+}
+
+fn delete_record_in(base: &Path, token: &str) -> Result<u64, String> {
+    let dir = record_dir_in(base, token)?;
+    let (bytes, _) = dir_stats(&dir);
+    fs::remove_dir_all(&dir).map_err(|error| format!("删除失败：{}", error))?;
+    Ok(bytes)
+}
+
+/// 永久删除一条隔离记录，返回释放的字节数。
+pub fn delete_uninstall_record(token: &str) -> Result<u64, String> {
+    delete_record_in(&quarantine_base(), token)
+}
+
+fn clear_records_in(base: &Path) -> ClearHistoryResult {
+    let mut out = ClearHistoryResult::default();
+    let Ok(entries) = fs::read_dir(base) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if !file_type.is_dir() || file_type.is_symlink() {
+            continue;
+        }
+        let dir = entry.path();
+        let (bytes, _) = dir_stats(&dir);
+        match fs::remove_dir_all(&dir) {
+            Ok(_) => {
+                out.removed += 1;
+                out.freed_bytes += bytes;
+            }
+            Err(error) => out
+                .failed
+                .push(format!("{}：{}", entry.file_name().to_string_lossy(), error)),
+        }
+    }
+    out
+}
+
+/// 清空隔离区里的全部记录。失败的条目逐条报告，不因单条失败中断。
+pub fn clear_uninstall_records() -> ClearHistoryResult {
+    clear_records_in(&quarantine_base())
 }
 
 #[cfg(test)]
@@ -806,4 +1077,158 @@ mod tests {
         assert_eq!(res.removed, 0);
         assert!(res.undo_token.is_empty());
     }
+
+    // ─── 卸载历史 ───────────────────────────────────────────────────
+
+    fn unique_history_base(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "wintop-history-{}-{}-{}",
+            std::process::id(),
+            name,
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn record_tokens_are_strict() {
+        assert!(is_record_token("wintop_1783845595928"));
+        assert!(!is_record_token("wintop_"));
+        assert!(!is_record_token("wintop_abc"));
+        assert!(!is_record_token("wintop_1/../x"));
+        assert!(!is_record_token("../wintop_123"));
+        assert!(!is_record_token("wintop_123\\.."));
+        assert!(!is_record_token("other_123"));
+    }
+
+    #[test]
+    fn delete_names_are_single_path_segments() {
+        assert!(is_safe_record_name("wintop_1783845595928"));
+        assert!(is_safe_record_name("legacy_record"));
+        assert!(!is_safe_record_name(""));
+        assert!(!is_safe_record_name("."));
+        assert!(!is_safe_record_name(".."));
+        assert!(!is_safe_record_name("../outside"));
+        assert!(!is_safe_record_name("a/b"));
+        assert!(!is_safe_record_name("a\\b"));
+    }
+
+    #[test]
+    fn history_lists_manifest_records_and_backfills_size() {
+        let base = unique_history_base("manifest");
+        let token = "wintop_1700000000000";
+        let dir = base.join(token);
+        let stored = dir.join("0_App");
+        fs::create_dir_all(&stored).unwrap();
+        fs::write(stored.join("data.bin"), vec![0u8; 2048]).unwrap();
+        let manifest = Manifest {
+            app_id: "HKCU|Test".into(),
+            app_name: "Test App".into(),
+            freed_bytes: 0,
+            items: vec![ManifestItem {
+                kind: "fs".into(),
+                original: "C:\\Old\\App".into(),
+                stored: stored.to_string_lossy().to_string(),
+                view: None,
+            }],
+        };
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let records = list_records_in(&base);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].token, token);
+        assert_eq!(records[0].app_name, "Test App");
+        assert_eq!(records[0].size_bytes, 2048);
+        assert_eq!(records[0].item_count, 1);
+        assert!(records[0].readable);
+        assert!(records[0].items[0].exists);
+
+        // 首次统计后回填清单，后续不再遍历。
+        let backfilled: Manifest =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(backfilled.freed_bytes, 2048);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn history_lists_unreadable_directories_for_cleanup() {
+        let base = unique_history_base("orphan");
+        let dir = base.join("wintop_1700000000001");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("orphan.bin"), vec![0u8; 100]).unwrap();
+
+        let records = list_records_in(&base);
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].readable);
+        assert_eq!(records[0].size_bytes, 100);
+        assert_eq!(records[0].item_count, 1);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn history_delete_rejects_traversal_and_removes_record() {
+        let base = unique_history_base("delete");
+        let token = "wintop_1700000000002";
+        let dir = base.join(token);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data.bin"), vec![0u8; 64]).unwrap();
+
+        assert!(delete_record_in(&base, "../outside").is_err());
+        let freed = delete_record_in(&base, token).unwrap();
+        assert!(freed >= 64);
+        assert!(!dir.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn history_delete_accepts_nonstandard_directory_names() {
+        let base = unique_history_base("delete-legacy");
+        let dir = base.join("legacy_record");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data.bin"), vec![0u8; 8]).unwrap();
+
+        assert!(delete_record_in(&base, "legacy_record").is_ok());
+        assert!(!dir.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn history_clear_removes_all_records() {
+        let base = unique_history_base("clear");
+        for token in ["wintop_1700000000003", "wintop_1700000000004"] {
+            let dir = base.join(token);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("data.bin"), vec![0u8; 32]).unwrap();
+        }
+        let result = clear_records_in(&base);
+        assert_eq!(result.removed, 2);
+        assert!(result.freed_bytes >= 64);
+        assert!(result.failed.is_empty());
+        assert!(list_records_in(&base).is_empty());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn missing_quarantine_directory_lists_nothing() {
+        let base = std::env::temp_dir().join(format!(
+            "wintop-history-missing-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        assert!(list_records_in(&base).is_empty());
+    }
+
 }

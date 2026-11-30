@@ -634,6 +634,30 @@ async fn undo_removal(undo_token: String) -> Result<String, String> {
         .unwrap_or_else(|_| Err("撤销任务异常退出".to_string()))
 }
 
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn list_uninstall_records() -> Vec<uninstall::QuarantineRecord> {
+    tauri::async_runtime::spawn_blocking(uninstall::list_uninstall_records)
+        .await
+        .unwrap_or_default()
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn delete_uninstall_record(token: String) -> Result<u64, String> {
+    tauri::async_runtime::spawn_blocking(move || uninstall::delete_uninstall_record(&token))
+        .await
+        .unwrap_or_else(|_| Err("删除任务异常退出".to_string()))
+}
+
+#[cfg(target_os = "windows")]
+#[tauri::command]
+async fn clear_uninstall_records() -> uninstall::ClearHistoryResult {
+    tauri::async_runtime::spawn_blocking(uninstall::clear_uninstall_records)
+        .await
+        .unwrap_or_default()
+}
+
 /// 托盘常驻：显示主窗口（从隐藏/最小化恢复并置前）。
 #[cfg(target_os = "windows")]
 fn show_main_window(app: &tauri::AppHandle) {
@@ -953,7 +977,10 @@ fn main() {
             remove_stale_uninstall_entry,
             is_app_installed,
             remove_residue,
-            undo_removal
+            undo_removal,
+            list_uninstall_records,
+            delete_uninstall_record,
+            clear_uninstall_records
         ])
         .build(tauri::generate_context!())
         .expect("error while building Win-Top");
